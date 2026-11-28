@@ -8,6 +8,7 @@ import Navigation from '@libs/Navigation/Navigation';
 import BaseRequestStepWorkspace from '@pages/iou/request/step/BaseRequestStepWorkspace';
 
 import {setCustomUnitID, setMoneyRequestParticipants} from '@userActions/IOU/MoneyRequest';
+import {setTransactionReport} from '@userActions/Transaction';
 
 import CONST from '@src/CONST';
 import ONYXKEYS from '@src/ONYXKEYS';
@@ -287,6 +288,35 @@ describe('IOURequestStepPerDiemWorkspace', () => {
         });
         expect(isLoaderShown()).toBe(false);
         expect(Navigation.navigate).not.toHaveBeenCalled();
+    });
+
+    it('keeps the loader in the tab when the rates read delivers nothing, and shows the list again once the user leaves the tab and comes back', async () => {
+        // Given a pick whose rates read fails online, so nothing is ever merged into the policy
+        const {blur, emitFocus} = renderPage();
+        await pickWorkspace(createPolicy(undefined));
+        await act(async () => {
+            jest.advanceTimersByTime(30000);
+        });
+
+        // Then the loader stays under the tab bar, the draft is untouched and no screen is pushed
+        expect(isLoaderShown()).toBe(true);
+        expect(setTransactionReport).not.toHaveBeenCalled();
+        expect(setMoneyRequestParticipants).not.toHaveBeenCalled();
+        expect(setCustomUnitID).not.toHaveBeenCalled();
+        expect(Navigation.navigate).not.toHaveBeenCalled();
+
+        // When the user switches to another tab and comes back
+        blur();
+        await act(async () => {
+            emitFocus();
+        });
+
+        // Then the workspace list is shown again, and picking again starts a new read
+        expect(isLoaderShown()).toBe(false);
+        expect(screen.UNSAFE_queryByType(BaseRequestStepWorkspace)).not.toBeNull();
+        await pickWorkspace(createPolicy(undefined));
+        expect(fetchPerDiemRates).toHaveBeenCalledTimes(2);
+        expect(isLoaderShown()).toBe(true);
     });
 
     it('shows the offline view in the tab and fetches the rates again when the connection comes back mid-load', async () => {
