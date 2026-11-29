@@ -85,6 +85,12 @@ function escalateIfFetchStalled(response: Awaited<ReturnType<typeof getMissingOn
         return false;
     }
 
+    // A catch-up staged behind queued writes moves only the pending watermark until the flush, which is progress too
+    const responseLastUpdateID = Number(response.lastUpdateID ?? CONST.DEFAULT_NUMBER_ID);
+    if (responseLastUpdateID > lastUpdateIDFromClient && getEffectiveLastUpdateID() >= responseLastUpdateID) {
+        return false;
+    }
+
     stalledFetch = {clientUpdateID: lastUpdateIDFromClient, time: Date.now()};
     Log.alert('[OnyxUpdateManager] GetMissingOnyxMessages did not advance the client, escalating to an incremental ReconnectApp', {
         lastUpdateIDFromClient,

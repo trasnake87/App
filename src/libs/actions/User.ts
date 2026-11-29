@@ -72,6 +72,7 @@ import {reconnectApp} from './App';
 import applyOnyxUpdatesReliably from './applyOnyxUpdatesReliably';
 import {getDeviceInfoWithID} from './Device';
 import {openOldDotLink} from './Link';
+import {getCurrentFlushPromise} from './QueuedOnyxUpdates';
 import {showReportActionNotification} from './Report';
 import {isAnonymousUser, resendValidateCode as sessionResendValidateCode} from './Session';
 import redirectToSignIn from './SignInRedirect';
@@ -933,8 +934,16 @@ function subscribeToUserEvents(
     );
 
     // Handles Onyx updates coming from Pusher through the mega multipleEvents.
-    PusherUtils.subscribeToMultiEvent(Pusher.TYPE.MULTIPLE_EVENT_TYPE.ONYX_API_UPDATE, (pushJSON: AnyOnyxServerUpdate[]) => {
+    PusherUtils.subscribeToMultiEvent(Pusher.TYPE.MULTIPLE_EVENT_TYPE.ONYX_API_UPDATE, (pushJSON: AnyOnyxServerUpdate[], options) => {
         debouncedPlaySoundForMessageType(pushJSON);
+
+        // OnyxUpdates staged this data behind writes that are still queued, so it lands with their responses. Notify once it is in Onyx.
+        if (options?.isStaged) {
+            getCurrentFlushPromise()
+                .then(() => triggerNotifications(pushJSON, currentUserAccountID, currentUserEmail, getTopmostOneTransactionThreadReportID(), formatPhoneNumber, getReportAttributes?.()))
+                .catch(() => {});
+            return Promise.resolve();
+        }
 
         return SequentialQueue.getCurrentRequest().then(() => {
             // If we don't have the currentUserAccountID (user is logged out) or this is not the

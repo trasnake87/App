@@ -1,3 +1,4 @@
+import {isClientTheLeader} from '@libs/ActiveClientManager';
 import {SIDE_EFFECT_REQUEST_COMMANDS, WRITE_COMMANDS} from '@libs/API/types';
 import Log from '@libs/Log';
 import Pusher from '@libs/Pusher';
@@ -21,6 +22,8 @@ import Onyx from 'react-native-onyx';
 
 import {getResetSignInFlowUpdate, signOutFromOldDot} from './HybridApp';
 import notifySearchOfTransactionWrites from './notifySearchOfTransactionWrites';
+import {getUpdates as getDeferredOnyxUpdates} from './OnyxUpdateManager/utils/DeferredOnyxUpdates';
+import {getLength as getPersistedRequestsLength} from './PersistedRequests';
 import {getCurrentFlushPromise, isEmpty as isQueuedOnyxUpdatesEmpty, queueOnyxUpdates} from './QueuedOnyxUpdates';
 
 // This key needs to be separate from ONYXKEYS.ONYX_UPDATES_FROM_SERVER so that it can be updated without triggering the callback when the server IDs are updated. If that
@@ -183,14 +186,32 @@ function applyHTTPSOnyxUpdates<TKey extends OnyxKey>(
         });
 }
 
-function applyPusherOnyxUpdates<TKey extends OnyxKey>(updates: Array<OnyxUpdateEvent<TKey>>, lastUpdateID: number) {
+/**
+ * Whether a WRITE's response is still to be applied: the write is queued or in flight, or its response is staged for the
+ * deferred flush or deferred behind a gap. Server data that lands meanwhile was built before that write, so applying it
+ * straight away rewinds the write's optimistic data until the response is flushed.
+ */
+function isWriteResponsePending(): boolean {
+    if (getPersistedRequestsLength() > 0 || !isQueuedOnyxUpdatesEmpty()) {
+        return true;
+    }
+    return Object.values(getDeferredOnyxUpdates()).some((update) => update.type === CONST.ONYX_UPDATE_TYPES.HTTPS && update.request?.data?.apiRequestType === CONST.API_REQUEST_TYPE.WRITE);
+}
+
+function applyPusherOnyxUpdates<TKey extends OnyxKey>(updates: Array<OnyxUpdateEvent<TKey>>, lastUpdateID: number, isStaged = false) {
     pusherEventsPromise = pusherEventsPromise.then(() => {
         Log.info('[OnyxUpdateManager] Applying pusher update', false, {lastUpdateID});
     });
 
     const {updatesToApply, hasServerClear} = addSignInFlowResetToServerClears(updates);
     const appliedPromise = updatesToApply
-        .reduce((promise, update) => promise.then(() => PusherUtils.triggerMultiEventHandler(update.eventType, update.data)), pusherEventsPromise)
+        .reduce(
+            (promise, update) =>
+                promise.then(() =>
+                    PusherUtils.triggerMultiEventHandler(update.eventType, update.data, {isStaged: isStaged && update.eventType === Pusher.TYPE.MULTIPLE_EVENT_TYPE.ONYX_API_UPDATE}),
+                ),
+            pusherEventsPromise,
+        )
         .then(() => {
             Log.info('[OnyxUpdateManager] Done applying Pusher update', false, {lastUpdateID});
             // Changes made elsewhere (another device, SmartScan, a posted card transaction) reach Search through here or through Airship pushes on native.
@@ -351,7 +372,7 @@ function apply<TKey extends OnyxKey>({lastUpdateID, previousUpdateID, type, requ
     if (type === CONST.ONYX_UPDATE_TYPES.HTTPS && request && response) {
         // A catch-up response newer than the staged WRITE updates joins them in the queue, so the deferred flush applies
         // them in server order instead of rewinding keys the catch-up already moved forward.
-        const shouldQueueBehindStagedWrites = isCatchUpRequest && !isQueuedOnyxUpdatesEmpty() && Number(lastUpdateID) >= lastUpdateIDPendingWriteFlush;
+        const shouldQueueBehindStagedWrites = isCatchUpRequest && isWriteResponsePending() && Number(lastUpdateID) >= lastUpdateIDPendingWriteFlush;
         const shouldQueueUpdates = request.data?.apiRequestType === CONST.API_REQUEST_TYPE.WRITE || shouldQueueBehindStagedWrites;
         const applyPromise = applyHTTPSOnyxUpdates(request, response, Number(lastUpdateID), shouldQueueUpdates).then((appliedResponse) => {
             // Reconnects deliver the server changes this client missed, so they tell Search about them like Pusher would.
@@ -376,6 +397,27 @@ function apply<TKey extends OnyxKey>({lastUpdateID, previousUpdateID, type, requ
             return applyPromise;
         }
         return advanceLastUpdateIDAfterApply(applyPromise);
+    }
+    // A push passed the gap check above, so it chains on data that is applied or already staged: staging it now keeps server order.
+    // Only the leader writes pushes (followers ignore them in the handler), and a push carrying the server's clear takes the usual path.
+    const hasServerClearInPush = !!updates?.some((update) => Array.isArray(update.data) && update.data.some((data) => data.onyxMethod === Onyx.METHOD.CLEAR));
+    if (type === CONST.ONYX_UPDATE_TYPES.PUSHER && updates && !hasServerClearInPush && isClientTheLeader() && isWriteResponsePending()) {
+        // Stage the Onyx data now, in arrival order, so the flush applies it before the responses of writes that are still queued.
+        // Other event types are not Onyx data and still go to their handlers below.
+        for (const update of updates) {
+            if (update.eventType === Pusher.TYPE.MULTIPLE_EVENT_TYPE.ONYX_API_UPDATE) {
+                const onyxData: AnyOnyxUpdate[] = update.data;
+                queueOnyxUpdates(onyxData);
+            }
+        }
+        if (shouldAdvanceLastUpdateID) {
+            lastUpdateIDPendingWriteFlush = Math.max(lastUpdateIDPendingWriteFlush, Number(lastUpdateID));
+        }
+        const applyPromise = applyPusherOnyxUpdates(updates, Number(lastUpdateID), true);
+        advanceLastUpdateIDAfterApply(applyPromise.then(() => getCurrentFlushPromise())).catch(() => {
+            lastUpdateIDPendingWriteFlush = 0;
+        });
+        return applyPromise;
     }
     if (type === CONST.ONYX_UPDATE_TYPES.PUSHER && updates) {
         if (shouldAdvanceLastUpdateID) {

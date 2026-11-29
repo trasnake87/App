@@ -10,7 +10,12 @@ import {reconnect} from './actions/Reconnect';
 import Log from './Log';
 import Pusher from './Pusher';
 
-type Callback<TKey extends OnyxKey> = (data: Array<OnyxServerUpdate<TKey>>) => Promise<void>;
+type MultiEventOptions = {
+    /** The event's Onyx data is already staged behind queued writes, so the handler must not write it again */
+    isStaged?: boolean;
+};
+
+type Callback<TKey extends OnyxKey> = (data: Array<OnyxServerUpdate<TKey>>, options?: MultiEventOptions) => Promise<void>;
 
 // Keeps track of all the callbacks that need triggered for each event type
 // Using `any` because callbacks can be registered with different key types dynamically.
@@ -26,12 +31,12 @@ function subscribeToMultiEvent<TKey extends OnyxKey>(eventType: string, callback
     multiEventCallbackMapping[eventType] = callback;
 }
 
-function triggerMultiEventHandler<TKey extends OnyxKey>(eventType: string, data: Array<OnyxServerUpdate<TKey>>): Promise<void> {
+function triggerMultiEventHandler<TKey extends OnyxKey>(eventType: string, data: Array<OnyxServerUpdate<TKey>>, options?: MultiEventOptions): Promise<void> {
     if (!multiEventCallbackMapping[eventType]) {
         Log.warn('[PusherUtils] Received unexpected multi-event', {eventType});
         return Promise.resolve();
     }
-    return (multiEventCallbackMapping[eventType] as Callback<TKey>)(data);
+    return (multiEventCallbackMapping[eventType] as Callback<TKey>)(data, options);
 }
 
 /**
