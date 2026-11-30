@@ -104,6 +104,48 @@ describe('Server data built before a move that is still queued', () => {
         expect(await getOnyxValue(ONYXKEYS.ONYX_UPDATES_LAST_UPDATE_ID_APPLIED_TO_CLIENT)).toBe(30);
     });
 
+    it.each([
+        ['GetMissingOnyxMessages', {command: SIDE_EFFECT_REQUEST_COMMANDS.GET_MISSING_ONYX_MESSAGES, data: {updateIDFrom: 10, updateIDTo: 20}}],
+        ['an incremental ReconnectApp', {command: SIDE_EFFECT_REQUEST_COMMANDS.RECONNECT_APP, data: {updateIDFrom: 10}}],
+    ])('applies the server clear from %s at once while the move is only queued', async (_name, request) => {
+        // When a catch-up response carries the server's clear while the move is still queued and no response is staged
+        await OnyxUpdates.apply({
+            type: CONST.ONYX_UPDATE_TYPES.HTTPS,
+            previousUpdateID: 10,
+            lastUpdateID: 20,
+            request,
+            response: {jsonCode: 200, onyxData: [{onyxMethod: Onyx.METHOD.CLEAR, key: ONYXKEYS.SESSION}]},
+        });
+        await waitForBatchedUpdates();
+
+        // Then the clear does not wait for the queued write: it is applied on arrival
+        expect(isQueuedOnyxUpdatesEmpty()).toBe(true);
+        expect(await getOnyxValue(TRANSACTION_KEY)).toBeUndefined();
+    });
+
+    it('still stages a catch-up response with the server clear behind a write response that is already staged', async () => {
+        // Given the move's response is already staged for the flush
+        await applyMoveResponse();
+        expect(isQueuedOnyxUpdatesEmpty()).toBe(false);
+
+        // When a newer catch-up response carries the server's clear
+        await OnyxUpdates.apply({
+            type: CONST.ONYX_UPDATE_TYPES.HTTPS,
+            previousUpdateID: 30,
+            lastUpdateID: 40,
+            request: {command: SIDE_EFFECT_REQUEST_COMMANDS.GET_MISSING_ONYX_MESSAGES, data: {updateIDFrom: 30, updateIDTo: 40}},
+            response: {jsonCode: 200, onyxData: [{onyxMethod: Onyx.METHOD.CLEAR, key: ONYXKEYS.SESSION}]},
+        });
+        await waitForBatchedUpdates();
+
+        // Then it joins the staged response in the queue and lands with the flush
+        expect((await getOnyxValue(ONYXKEYS.SESSION))?.accountID).toBe(1);
+        PersistedRequests.clear();
+        await flushQueue();
+        await waitForBatchedUpdates();
+        expect((await getOnyxValue(ONYXKEYS.SESSION))?.accountID).toBeUndefined();
+    });
+
     it('keeps a Pusher update off the moved expense until the move is answered', async () => {
         PusherHelper.setup();
         subscribeToUserEvents(1, 'test@example.com', () => undefined, formatPhoneNumber, undefined);
