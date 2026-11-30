@@ -26,7 +26,8 @@ import type {Policy, Report} from '@src/types/onyx';
 
 import type {OnyxEntry} from 'react-native-onyx';
 
-import React, {useEffect, useRef, useState} from 'react';
+import {NavigationContext} from '@react-navigation/core';
+import React, {useContext, useEffect, useRef, useState} from 'react';
 import {View} from 'react-native';
 import Onyx from 'react-native-onyx';
 
@@ -50,7 +51,7 @@ function IOURequestStepPerDiemWorkspace({route, navigation, transaction}: IOUReq
     const [pendingPolicy] = useOnyx(`${ONYXKEYS.COLLECTION.POLICY}${pendingPolicyID}`);
     const {isOffline} = useNetwork({
         onReconnect: () => {
-            if (!pendingPolicyID || getPerDiemCustomUnit(pendingPolicy)) {
+            if (!pendingPolicyID || getPerDiemCustomUnit(pendingPolicy)?.rates) {
                 return;
             }
             fetchPerDiemRates(pendingPolicyID);
@@ -58,6 +59,7 @@ function IOURequestStepPerDiemWorkspace({route, navigation, transaction}: IOUReq
     });
     // Workspace chat read on selection, reused when the pending policy's per diem rates arrive
     const pendingPolicyExpenseChat = useRef<OnyxEntry<Report>>(undefined);
+    const tabNavigation = useContext(NavigationContext);
 
     const applyWorkspace = (policy: OnyxEntry<Policy>, policyExpenseChat: OnyxEntry<Report>) => {
         const {targetReport, targetIouType, transactionReportID} = getInitialPerDiemTargetReport(
@@ -75,16 +77,16 @@ function IOURequestStepPerDiemWorkspace({route, navigation, transaction}: IOUReq
 
         const perDiemUnit = getPerDiemCustomUnit(policy);
         setCustomUnitID(transactionID, perDiemUnit?.customUnitID ?? CONST.CUSTOM_UNITS.FAKE_P2P_ID, policy?.id);
-        if (!perDiemUnit && policy?.id) {
+        if (!perDiemUnit?.rates && policy?.id) {
             fetchPerDiemRates(policy.id);
         }
 
         const canDestinationResolvePolicy = !!perDiemUnit || (!!targetReport.policyID && targetReport.policyID !== CONST.POLICY.ID_FAKE);
-        if (!canDestinationResolvePolicy) {
+        // Wait under the tab bar; offline, Destination's offline view keeps its "<" and reconnect fetch
+        if (!canDestinationResolvePolicy || (!perDiemUnit?.rates && !isOffline)) {
             setPendingPolicyID(policy?.id);
             return;
         }
-        setPendingPolicyID(undefined);
 
         setTransactionReport(transactionID, {reportID: transactionReportID}, true);
         if (targetIouType === CONST.IOU.TYPE.TRACK) {
@@ -117,13 +119,25 @@ function IOURequestStepPerDiemWorkspace({route, navigation, transaction}: IOUReq
     };
 
     useEffect(() => {
-        if (!pendingPolicyID || !getPerDiemCustomUnit(pendingPolicy)) {
+        if (!pendingPolicyID || !getPerDiemCustomUnit(pendingPolicy)?.rates) {
             return;
         }
-        const frame = requestAnimationFrame(() => applyWorkspace(pendingPolicy, pendingPolicyExpenseChat.current));
+        const frame = requestAnimationFrame(() => {
+            if (tabNavigation && !tabNavigation.isFocused()) {
+                return; // user switched tabs
+            }
+            applyWorkspace(pendingPolicy, pendingPolicyExpenseChat.current);
+        });
         return () => cancelAnimationFrame(frame);
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [pendingPolicy, pendingPolicyID]);
+
+    useEffect(() => {
+        if (!pendingPolicyID || !tabNavigation) {
+            return;
+        }
+        return tabNavigation.addListener('focus', () => setPendingPolicyID(undefined));
+    }, [pendingPolicyID, tabNavigation]);
 
     if (pendingPolicyID) {
         if (isOffline) {
