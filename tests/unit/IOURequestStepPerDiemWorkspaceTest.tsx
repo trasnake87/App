@@ -359,6 +359,28 @@ describe('IOURequestStepPerDiemWorkspace', () => {
         expect(Navigation.navigate).not.toHaveBeenCalled();
     });
 
+    it('shows the list again when the user visits another tab while the tab waits offline, and a pick made offline then opens Destination', async () => {
+        // Given a pick that is waiting for the rates when the connection drops
+        const {blur, emitFocus} = renderPage();
+        await pickWorkspace(createPolicy(undefined));
+        await setOffline(true);
+        expect(screen.UNSAFE_queryByType(FullPageOfflineBlockingView)).not.toBeNull();
+
+        // When the user switches to another tab and comes back, still offline
+        blur();
+        await act(async () => {
+            emitFocus();
+        });
+
+        // Then the workspace list is back in place of the offline view
+        expect(screen.UNSAFE_queryByType(FullPageOfflineBlockingView)).toBeNull();
+        expect(screen.UNSAFE_queryByType(BaseRequestStepWorkspace)).not.toBeNull();
+
+        // And a pick made while offline opens Destination, whose offline view has its own way back
+        await pickWorkspace(createPolicy(undefined));
+        expect(Navigation.navigate).toHaveBeenCalledTimes(1);
+    });
+
     it('opens Destination at once when offline, so its offline view and reconnect fetch take over', async () => {
         // Given the user is offline
         await setOffline(true);
