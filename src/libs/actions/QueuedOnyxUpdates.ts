@@ -13,6 +13,9 @@ import Onyx from 'react-native-onyx';
 let queuedOnyxUpdates: AnyOnyxUpdate[] = [];
 let currentAccountID: number | undefined;
 
+// Server data that only waits behind queued writes (see OnyxUpdates.apply). The responses of WRITE requests, and what is staged behind them, are not in here.
+const heldServerUpdates = new WeakSet<AnyOnyxUpdate>();
+
 // Queued WRITE updates only land in Onyx when flushQueue() runs, so we track a promise that settles with that
 // flush. OnyxUpdates.apply uses it to hold the lastUpdateID watermark back until the data is actually applied.
 let flushPromise: Promise<void> | null = null;
@@ -29,8 +32,14 @@ Onyx.connectWithoutView({
 
 /**
  * @param updates Onyx updates to queue for later
+ * @param isHeldServerData Whether this is server data that only waits behind queued writes, as opposed to a WRITE response and what is staged behind it
  */
-function queueOnyxUpdates<TKey extends OnyxKey>(updates: Array<OnyxUpdate<TKey>>): Promise<void> {
+function queueOnyxUpdates<TKey extends OnyxKey>(updates: Array<OnyxUpdate<TKey>>, isHeldServerData = false): Promise<void> {
+    if (isHeldServerData) {
+        for (const update of updates) {
+            heldServerUpdates.add(update);
+        }
+    }
     queuedOnyxUpdates = queuedOnyxUpdates.concat(updates);
 
     if (!flushPromise) {
@@ -102,4 +111,22 @@ function isEmpty() {
     return queuedOnyxUpdates.length === 0;
 }
 
-export {queueOnyxUpdates, flushQueue, getCurrentFlushPromise, isEmpty};
+/** Whether anything is staged apart from server data that only waits behind queued writes */
+function hasStagedWriteResponse(): boolean {
+    return queuedOnyxUpdates.some((update) => !heldServerUpdates.has(update));
+}
+
+/** Whether the server's clear is staged for the flush */
+function hasStagedServerClear(): boolean {
+    return queuedOnyxUpdates.some((update) => update.onyxMethod === Onyx.METHOD.CLEAR);
+}
+
+/**
+ * Drops the server data that only waits behind queued writes. The server's clear wipes everything that came before it,
+ * so that data must not be written after it.
+ */
+function discardHeldServerUpdates() {
+    queuedOnyxUpdates = queuedOnyxUpdates.filter((update) => !heldServerUpdates.has(update));
+}
+
+export {queueOnyxUpdates, flushQueue, getCurrentFlushPromise, isEmpty, hasStagedWriteResponse, hasStagedServerClear, discardHeldServerUpdates};

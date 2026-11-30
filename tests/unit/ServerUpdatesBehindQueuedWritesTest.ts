@@ -31,6 +31,8 @@ const OLD_REPORT_ID = '100';
 const NEW_REPORT_ID = '200';
 const TRANSACTION_KEY = `${ONYXKEYS.COLLECTION.TRANSACTION}1` as const;
 const OLD_REPORT_KEY = `${ONYXKEYS.COLLECTION.REPORT}${OLD_REPORT_ID}` as const;
+const OTHER_REPORT_ID = '300';
+const OTHER_REPORT_KEY = `${ONYXKEYS.COLLECTION.REPORT}${OTHER_REPORT_ID}` as const;
 
 // A rule's edit of the expense as the server stored it before the move: the expense still on the old report
 const ruleEdit: Array<OnyxServerUpdate<OnyxKey>> = [
@@ -52,6 +54,39 @@ function applyMoveResponse() {
         request: {command: WRITE_COMMANDS.CHANGE_TRANSACTIONS_REPORT, data: {apiRequestType: CONST.API_REQUEST_TYPE.WRITE}},
         response: {jsonCode: 200, onyxData: moveResponse},
     });
+}
+
+// The server's clear, and server data about another report that has nothing to do with the move
+const serverClear: Array<OnyxServerUpdate<OnyxKey>> = [{onyxMethod: Onyx.METHOD.CLEAR, key: ONYXKEYS.SESSION}];
+const otherReportUpdate: Array<OnyxServerUpdate<OnyxKey>> = [{onyxMethod: Onyx.METHOD.MERGE, key: OTHER_REPORT_KEY, value: {reportID: OTHER_REPORT_ID, reportName: 'Other report'}}];
+
+function applyCatchUp(previousUpdateID: number, lastUpdateID: number, onyxData: Array<OnyxServerUpdate<OnyxKey>>) {
+    return OnyxUpdates.apply({
+        type: CONST.ONYX_UPDATE_TYPES.HTTPS,
+        previousUpdateID,
+        lastUpdateID,
+        request: {command: SIDE_EFFECT_REQUEST_COMMANDS.GET_MISSING_ONYX_MESSAGES, data: {updateIDFrom: previousUpdateID, updateIDTo: lastUpdateID}},
+        response: {jsonCode: 200, onyxData},
+    });
+}
+
+function applyPush(
+    previousUpdateID: number,
+    lastUpdateID: number,
+    data: Array<OnyxServerUpdate<OnyxKey>>,
+    type: typeof CONST.ONYX_UPDATE_TYPES.PUSHER | typeof CONST.ONYX_UPDATE_TYPES.AIRSHIP = CONST.ONYX_UPDATE_TYPES.PUSHER,
+) {
+    return OnyxUpdates.apply({type, previousUpdateID, lastUpdateID, updates: [{eventType: Pusher.TYPE.MULTIPLE_EVENT_TYPE.ONYX_API_UPDATE, data}]});
+}
+
+async function isSignedIn() {
+    return !!(await getOnyxValue(ONYXKEYS.SESSION))?.accountID;
+}
+
+async function flushQueuedUpdates() {
+    PersistedRequests.clear();
+    await flushQueue();
+    await waitForBatchedUpdates();
 }
 
 describe('Server data built before a move that is still queued', () => {
@@ -102,48 +137,6 @@ describe('Server data built before a move that is still queued', () => {
         expect(await getOnyxValue(TRANSACTION_KEY)).toEqual(expect.objectContaining({reportID: NEW_REPORT_ID, comment: {comment: 'set by the rule'}}));
         expect((await getOnyxValue(OLD_REPORT_KEY))?.transactionCount).toBe(0);
         expect(await getOnyxValue(ONYXKEYS.ONYX_UPDATES_LAST_UPDATE_ID_APPLIED_TO_CLIENT)).toBe(30);
-    });
-
-    it.each([
-        ['GetMissingOnyxMessages', {command: SIDE_EFFECT_REQUEST_COMMANDS.GET_MISSING_ONYX_MESSAGES, data: {updateIDFrom: 10, updateIDTo: 20}}],
-        ['an incremental ReconnectApp', {command: SIDE_EFFECT_REQUEST_COMMANDS.RECONNECT_APP, data: {updateIDFrom: 10}}],
-    ])('applies the server clear from %s at once while the move is only queued', async (_name, request) => {
-        // When a catch-up response carries the server's clear while the move is still queued and no response is staged
-        await OnyxUpdates.apply({
-            type: CONST.ONYX_UPDATE_TYPES.HTTPS,
-            previousUpdateID: 10,
-            lastUpdateID: 20,
-            request,
-            response: {jsonCode: 200, onyxData: [{onyxMethod: Onyx.METHOD.CLEAR, key: ONYXKEYS.SESSION}]},
-        });
-        await waitForBatchedUpdates();
-
-        // Then the clear does not wait for the queued write: it is applied on arrival
-        expect(isQueuedOnyxUpdatesEmpty()).toBe(true);
-        expect(await getOnyxValue(TRANSACTION_KEY)).toBeUndefined();
-    });
-
-    it('still stages a catch-up response with the server clear behind a write response that is already staged', async () => {
-        // Given the move's response is already staged for the flush
-        await applyMoveResponse();
-        expect(isQueuedOnyxUpdatesEmpty()).toBe(false);
-
-        // When a newer catch-up response carries the server's clear
-        await OnyxUpdates.apply({
-            type: CONST.ONYX_UPDATE_TYPES.HTTPS,
-            previousUpdateID: 30,
-            lastUpdateID: 40,
-            request: {command: SIDE_EFFECT_REQUEST_COMMANDS.GET_MISSING_ONYX_MESSAGES, data: {updateIDFrom: 30, updateIDTo: 40}},
-            response: {jsonCode: 200, onyxData: [{onyxMethod: Onyx.METHOD.CLEAR, key: ONYXKEYS.SESSION}]},
-        });
-        await waitForBatchedUpdates();
-
-        // Then it joins the staged response in the queue and lands with the flush
-        expect((await getOnyxValue(ONYXKEYS.SESSION))?.accountID).toBe(1);
-        PersistedRequests.clear();
-        await flushQueue();
-        await waitForBatchedUpdates();
-        expect((await getOnyxValue(ONYXKEYS.SESSION))?.accountID).toBeUndefined();
     });
 
     it('keeps a Pusher update off the moved expense until the move is answered', async () => {
@@ -267,5 +260,152 @@ describe('Server data built before a move that is still queued', () => {
         expect(isQueuedOnyxUpdatesEmpty()).toBe(true);
         expect((await getOnyxValue(ONYXKEYS.ONYX_UPDATES_FROM_SERVER))?.lastUpdateID).toBe(20);
         expect((await getOnyxValue(TRANSACTION_KEY))?.reportID).toBe(NEW_REPORT_ID);
+    });
+
+    // The server's clear ends the session. With or without the hold it has to be applied at the same moment, and nothing received before it may be written after it.
+    describe('around the server clear', () => {
+        beforeEach(() => {
+            PusherHelper.setup();
+            subscribeToUserEvents(1, 'test@example.com', () => undefined, formatPhoneNumber, undefined);
+        });
+
+        it.each([
+            ['GetMissingOnyxMessages', {command: SIDE_EFFECT_REQUEST_COMMANDS.GET_MISSING_ONYX_MESSAGES, data: {updateIDFrom: 10, updateIDTo: 20}}],
+            ['an incremental ReconnectApp', {command: SIDE_EFFECT_REQUEST_COMMANDS.RECONNECT_APP, data: {updateIDFrom: 10}}],
+        ])('applies the clear from %s on arrival while the move is only queued', async (_name, request) => {
+            // When a catch-up response carries the clear while the move is still queued and no response is staged
+            await OnyxUpdates.apply({type: CONST.ONYX_UPDATE_TYPES.HTTPS, previousUpdateID: 10, lastUpdateID: 20, request, response: {jsonCode: 200, onyxData: serverClear}});
+            await waitForBatchedUpdates();
+
+            // Then the clear does not wait for the queued write
+            expect(isQueuedOnyxUpdatesEmpty()).toBe(true);
+            expect(await isSignedIn()).toBe(false);
+        });
+
+        it.each([
+            ['a push', () => applyPush(10, 12, otherReportUpdate)],
+            ['a catch-up response', () => applyCatchUp(10, 12, otherReportUpdate)],
+        ])('applies the clear from a catch-up response on arrival after %s was held, and does not write what was held', async (_name, applyOlderServerData) => {
+            // Given server data that arrived while the move was still queued
+            await applyOlderServerData();
+            await waitForBatchedUpdates();
+
+            // When a catch-up response carries the clear
+            await applyCatchUp(12, 20, serverClear);
+            await waitForBatchedUpdates();
+
+            // Then the clear is applied on arrival
+            expect(await isSignedIn()).toBe(false);
+
+            // And the data from before the clear is not written after it
+            await flushQueuedUpdates();
+            expect(await getOnyxValue(OTHER_REPORT_KEY)).toBeUndefined();
+        });
+
+        it.each([
+            ['Pusher', CONST.ONYX_UPDATE_TYPES.PUSHER],
+            ['Airship', CONST.ONYX_UPDATE_TYPES.AIRSHIP],
+        ])('applies a clear pushed by %s on arrival after a push was held, and does not write what was held', async (_name, type) => {
+            // Given a push that arrived while the move was still queued
+            await applyPush(10, 12, otherReportUpdate);
+            await waitForBatchedUpdates();
+
+            // When a push carries the clear
+            await applyPush(12, 20, serverClear, type);
+            await waitForBatchedUpdates();
+
+            // Then the clear is applied on arrival
+            expect(await isSignedIn()).toBe(false);
+
+            // And the push from before the clear is not written after it
+            await flushQueuedUpdates();
+            expect(await getOnyxValue(OTHER_REPORT_KEY)).toBeUndefined();
+        });
+
+        it('stages the clear from a catch-up response behind a write response that is already staged', async () => {
+            // Given the move's response is already staged for the flush
+            await applyMoveResponse();
+            expect(isQueuedOnyxUpdatesEmpty()).toBe(false);
+
+            // When a newer catch-up response carries the clear
+            await applyCatchUp(30, 40, serverClear);
+            await waitForBatchedUpdates();
+
+            // Then it joins the staged response in the queue and lands with the flush
+            expect(await isSignedIn()).toBe(true);
+            await flushQueuedUpdates();
+            expect(await isSignedIn()).toBe(false);
+        });
+
+        it('does not write what was held when the clear is staged behind a write response', async () => {
+            // Given a push that arrived while the move was still queued, and then the move's response, staged for the flush
+            await applyPush(10, 12, otherReportUpdate);
+            await applyMoveResponse();
+
+            // When a newer catch-up response carries the clear
+            await applyCatchUp(30, 40, serverClear);
+            await waitForBatchedUpdates();
+
+            // Then the clear lands with the flush, and the push from before it is not written after it
+            expect(await isSignedIn()).toBe(true);
+            await flushQueuedUpdates();
+            expect(await isSignedIn()).toBe(false);
+            expect(await getOnyxValue(OTHER_REPORT_KEY)).toBeUndefined();
+        });
+
+        it('does not hold a push while the clear is staged', async () => {
+            // Given the clear is staged behind the move's response
+            await applyMoveResponse();
+            await applyCatchUp(30, 40, serverClear);
+
+            // When a push arrives before the flush
+            await applyPush(40, 41, otherReportUpdate);
+            await waitForBatchedUpdates();
+
+            // Then it is written on arrival, as it is without the hold
+            expect((await getOnyxValue(OTHER_REPORT_KEY))?.reportName).toBe('Other report');
+        });
+
+        it('does not hold a push that arrives while a pushed clear is being applied', async () => {
+            // When a push carries the clear and another push follows before the clear has been applied
+            const clearApplied = applyPush(10, 20, serverClear);
+            const laterPushApplied = applyPush(20, 21, otherReportUpdate);
+
+            // Then the later push is not staged: it lines up behind the clear, as it does without the hold
+            expect(isQueuedOnyxUpdatesEmpty()).toBe(true);
+            await clearApplied;
+            await laterPushApplied;
+            await waitForBatchedUpdates();
+            expect(await isSignedIn()).toBe(false);
+            expect((await getOnyxValue(OTHER_REPORT_KEY))?.reportName).toBe('Other report');
+        });
+
+        it('keeps a write response that carries the clear staged until the flush', async () => {
+            // When the move's own response carries the clear
+            await OnyxUpdates.apply({
+                type: CONST.ONYX_UPDATE_TYPES.HTTPS,
+                previousUpdateID: 10,
+                lastUpdateID: 20,
+                request: {command: WRITE_COMMANDS.CHANGE_TRANSACTIONS_REPORT, data: {apiRequestType: CONST.API_REQUEST_TYPE.WRITE}},
+                response: {jsonCode: 200, onyxData: serverClear},
+            });
+            await waitForBatchedUpdates();
+
+            // Then it lands with the flush, like every write response
+            expect(await isSignedIn()).toBe(true);
+            await flushQueuedUpdates();
+            expect(await isSignedIn()).toBe(false);
+        });
+
+        it('applies the clear from a catch-up response on arrival when no write is waiting', async () => {
+            await PersistedRequests.clear();
+            await waitForBatchedUpdates();
+
+            await applyCatchUp(10, 20, serverClear);
+            await waitForBatchedUpdates();
+
+            expect(isQueuedOnyxUpdatesEmpty()).toBe(true);
+            expect(await isSignedIn()).toBe(false);
+        });
     });
 });
