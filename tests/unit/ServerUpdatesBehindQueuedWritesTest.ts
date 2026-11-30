@@ -1,4 +1,5 @@
 import {SIDE_EFFECT_REQUEST_COMMANDS, WRITE_COMMANDS} from '@libs/API/types';
+import * as SequentialQueue from '@libs/Network/SequentialQueue';
 import Pusher from '@libs/Pusher';
 import PusherUtils from '@libs/PusherUtils';
 
@@ -8,7 +9,7 @@ import CONST from '@src/CONST';
 import applyOnyxUpdatesReliably from '@src/libs/actions/applyOnyxUpdatesReliably';
 import * as OnyxUpdates from '@src/libs/actions/OnyxUpdates';
 import * as PersistedRequests from '@src/libs/actions/PersistedRequests';
-import {flushQueue, isEmpty as isQueuedOnyxUpdatesEmpty} from '@src/libs/actions/QueuedOnyxUpdates';
+import {flushQueue, getCurrentFlushPromise, isEmpty as isQueuedOnyxUpdatesEmpty} from '@src/libs/actions/QueuedOnyxUpdates';
 import ONYXKEYS from '@src/ONYXKEYS';
 import type {OnyxServerUpdate} from '@src/types/onyx/OnyxUpdatesFromServer';
 
@@ -380,6 +381,81 @@ describe('Server data built before a move that is still queued', () => {
             expect((await getOnyxValue(OTHER_REPORT_KEY))?.reportName).toBe('Other report');
         });
 
+        it('does not hold a push that arrives while a clear from a catch-up response is being applied', async () => {
+            // When a catch-up response carries the clear and a push follows before the clear has been applied
+            const clearApplied = applyCatchUp(10, 20, serverClear);
+            const laterPushApplied = applyPush(20, 21, otherReportUpdate);
+
+            // Then the push is not staged: it is written as it is without the hold
+            expect(isQueuedOnyxUpdatesEmpty()).toBe(true);
+            await clearApplied;
+            await laterPushApplied;
+            await waitForBatchedUpdates();
+            expect(await isSignedIn()).toBe(false);
+            expect((await getOnyxValue(OTHER_REPORT_KEY))?.reportName).toBe('Other report');
+        });
+
+        it('does not hold a push that arrives while the flush is writing a staged clear', async () => {
+            // Given the clear is staged behind the move's response, and the flush has started while a write is still queued
+            await applyMoveResponse();
+            await applyCatchUp(30, 40, serverClear);
+            const flushed = flushQueue();
+
+            // When a push arrives before the flush has finished
+            const pushApplied = applyPush(40, 41, otherReportUpdate);
+
+            // Then it is not staged: it is written as it is without the hold
+            expect(isQueuedOnyxUpdatesEmpty()).toBe(true);
+            await flushed;
+            await pushApplied;
+            await waitForBatchedUpdates();
+            expect((await getOnyxValue(OTHER_REPORT_KEY))?.reportName).toBe('Other report');
+        });
+
+        it('leaves nothing waiting for a flush once the held data was dropped', async () => {
+            // Given a push that arrived while the move was still queued
+            await applyPush(10, 12, otherReportUpdate);
+            await waitForBatchedUpdates();
+
+            // When a catch-up response carries the clear, and nothing else is staged
+            await applyCatchUp(12, 20, serverClear);
+            await waitForBatchedUpdates();
+
+            // Then there is no flush left to wait for, as without the hold
+            let isFlushSettled = false;
+            getCurrentFlushPromise().then(() => {
+                isFlushSettled = true;
+            });
+            await waitForBatchedUpdates();
+            expect(isQueuedOnyxUpdatesEmpty()).toBe(true);
+            expect(isFlushSettled).toBe(true);
+        });
+
+        it.each([
+            ['a catch-up response', () => applyCatchUp(12, 20, serverClear), true],
+            ['a push', () => applyPush(12, 20, serverClear), false],
+        ])('keeps a ReconnectApp response that went through the write queue staged when %s brings the clear', async (_name, applyClear, isClearStagedBehindIt) => {
+            // Given an incremental ReconnectApp was sent through the write queue and its response is staged, like every write response
+            await OnyxUpdates.apply({
+                type: CONST.ONYX_UPDATE_TYPES.HTTPS,
+                previousUpdateID: 10,
+                lastUpdateID: 12,
+                request: {command: WRITE_COMMANDS.RECONNECT_APP, data: {apiRequestType: CONST.API_REQUEST_TYPE.WRITE, updateIDFrom: 10}},
+                response: {jsonCode: 200, onyxData: otherReportUpdate},
+            });
+            await waitForBatchedUpdates();
+
+            // When the clear arrives
+            await applyClear();
+            await waitForBatchedUpdates();
+
+            // Then the response is still staged, and a catch-up response with the clear waits behind it
+            expect(isQueuedOnyxUpdatesEmpty()).toBe(false);
+            expect(await isSignedIn()).toBe(isClearStagedBehindIt);
+            await flushQueuedUpdates();
+            expect(await isSignedIn()).toBe(false);
+        });
+
         it('keeps a write response that carries the clear staged until the flush', async () => {
             // When the move's own response carries the clear
             await OnyxUpdates.apply({
@@ -406,6 +482,32 @@ describe('Server data built before a move that is still queued', () => {
 
             expect(isQueuedOnyxUpdatesEmpty()).toBe(true);
             expect(await isSignedIn()).toBe(false);
+        });
+
+        // The one place where the outcome differs from the behaviour without the hold, on purpose: there a push waits for the request in flight,
+        // so one that arrived before the clear can be written after it. A held push is older than the clear and is dropped.
+        it('does not write a held push after the clear when the request in flight finishes later', async () => {
+            // Given a request in flight, and a push that arrived while the move was still queued
+            let finishRequest: () => void = () => undefined;
+            const requestInFlight = new Promise<void>((resolve) => {
+                finishRequest = resolve;
+            });
+            const getCurrentRequestSpy = jest.spyOn(SequentialQueue, 'getCurrentRequest').mockReturnValue(requestInFlight);
+            const pushApplied = applyPush(10, 12, otherReportUpdate);
+            await waitForBatchedUpdates();
+
+            // When a catch-up response carries the clear and the request finishes after it
+            await applyCatchUp(12, 20, serverClear);
+            await waitForBatchedUpdates();
+            finishRequest();
+            await pushApplied;
+            await waitForBatchedUpdates();
+            getCurrentRequestSpy.mockRestore();
+
+            // Then the clear was applied on arrival and the older push is not written after it
+            expect(await isSignedIn()).toBe(false);
+            await flushQueuedUpdates();
+            expect(await getOnyxValue(OTHER_REPORT_KEY)).toBeUndefined();
         });
     });
 });

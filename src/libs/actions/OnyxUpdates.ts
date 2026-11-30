@@ -24,7 +24,7 @@ import {getResetSignInFlowUpdate, signOutFromOldDot} from './HybridApp';
 import notifySearchOfTransactionWrites from './notifySearchOfTransactionWrites';
 import {getUpdates as getDeferredOnyxUpdates} from './OnyxUpdateManager/utils/DeferredOnyxUpdates';
 import {getLength as getPersistedRequestsLength} from './PersistedRequests';
-import {discardHeldServerUpdates, getCurrentFlushPromise, hasStagedServerClear, hasStagedWriteResponse, isEmpty as isQueuedOnyxUpdatesEmpty, queueOnyxUpdates} from './QueuedOnyxUpdates';
+import {discardHeldServerUpdates, getCurrentFlushPromise, hasPendingServerClear, hasStagedWriteResponse, isEmpty as isQueuedOnyxUpdatesEmpty, queueOnyxUpdates} from './QueuedOnyxUpdates';
 
 // This key needs to be separate from ONYXKEYS.ONYX_UPDATES_FROM_SERVER so that it can be updated without triggering the callback when the server IDs are updated. If that
 // callback were triggered it would lead to duplicate processing of server updates.
@@ -72,8 +72,8 @@ let pusherEventsPromise = Promise.resolve();
 
 let airshipEventsPromise = Promise.resolve();
 
-// Pushes with the server's clear that are on their way through the handlers
-let pushedServerClearsBeingApplied = 0;
+// Batches with the server's clear that arrived and are being applied without waiting for the flush
+let serverClearsBeingApplied = 0;
 
 /**
  * A clear from the server ends the session, so on HybridApp the sign-in flow restarts, the same as after a client sign-out. Onyx runs a batch's clear first and the
@@ -208,19 +208,17 @@ function isWriteResponsePending(): boolean {
  * every update takes the path it takes without the hold, so nothing can end up on the wrong side of the clear.
  */
 function isHoldingServerData(): boolean {
-    return pushedServerClearsBeingApplied === 0 && !hasStagedServerClear() && isWriteResponsePending();
+    return serverClearsBeingApplied === 0 && !hasPendingServerClear() && isWriteResponsePending();
 }
 
 /**
- * Applies a push that carries the server's clear. The clear wipes everything that came before it, so server data that was only held is dropped
- * instead of being written after it. Until the clear has been applied nothing more is held (see isHoldingServerData), so later updates line up
- * behind it as they do without the hold.
+ * Applies a batch that carries the server's clear and does not wait for the flush. Until the clear has been applied nothing is held
+ * (see isHoldingServerData), so later updates line up behind it as they do without the hold.
  */
-function applyPushWithServerClear(applyPush: () => Promise<void>): Promise<void> {
-    discardHeldServerUpdates();
-    pushedServerClearsBeingApplied++;
-    return applyPush().finally(() => {
-        pushedServerClearsBeingApplied--;
+function applyServerClearOnArrival<T>(applyBatch: () => Promise<T>): Promise<T> {
+    serverClearsBeingApplied++;
+    return applyBatch().finally(() => {
+        serverClearsBeingApplied--;
     });
 }
 
@@ -405,12 +403,15 @@ function apply<TKey extends OnyxKey>({lastUpdateID, previousUpdateID, type, requ
         }
         // While server data is held, a catch-up also waits for writes that are still queued or unanswered. The server's clear is never held:
         // a response that carries it only joins WRITE responses that are already staged, as it does without the hold.
+        // A catch-up that is itself a WRITE (ReconnectApp goes through the write queue) is staged as a WRITE response and is never "held".
+        const isWriteResponse = request.data?.apiRequestType === CONST.API_REQUEST_TYPE.WRITE;
         const isBehindStagedWrites = hasStagedWriteResponse();
-        const isHeldBehindQueuedWrites = !isBehindStagedWrites && !hasServerClearInResponse && isHoldingServerData();
+        const isHeldBehindQueuedWrites = !isWriteResponse && !isBehindStagedWrites && !hasServerClearInResponse && isHoldingServerData();
         const shouldQueueBehindStagedWrites = isCatchUpRequest && (isBehindStagedWrites || isHeldBehindQueuedWrites) && Number(lastUpdateID) >= lastUpdateIDPendingWriteFlush;
-        const shouldQueueUpdates = request.data?.apiRequestType === CONST.API_REQUEST_TYPE.WRITE || shouldQueueBehindStagedWrites;
+        const shouldQueueUpdates = isWriteResponse || shouldQueueBehindStagedWrites;
         const isHeldServerData = shouldQueueBehindStagedWrites && isHeldBehindQueuedWrites;
-        const applyPromise = applyHTTPSOnyxUpdates(request, response, Number(lastUpdateID), shouldQueueUpdates, isHeldServerData).then((appliedResponse) => {
+        const applyResponse = () => applyHTTPSOnyxUpdates(request, response, Number(lastUpdateID), shouldQueueUpdates, isHeldServerData);
+        const applyPromise = (hasServerClearInResponse && !shouldQueueUpdates ? applyServerClearOnArrival(applyResponse) : applyResponse()).then((appliedResponse) => {
             // Reconnects deliver the server changes this client missed, so they tell Search about them like Pusher would.
             if (isCatchUpRequest || isFullReconnectRequest) {
                 notifySearchOfTransactionWrites(response.onyxData);
@@ -455,17 +456,21 @@ function apply<TKey extends OnyxKey>({lastUpdateID, previousUpdateID, type, requ
         });
         return applyPromise;
     }
+    if (hasServerClearInPush) {
+        // The clear wipes everything that came before it, so server data that was only held is dropped instead of being written after it
+        discardHeldServerUpdates();
+    }
     if (type === CONST.ONYX_UPDATE_TYPES.PUSHER && updates) {
         if (shouldAdvanceLastUpdateID) {
             lastUpdateIDPendingPusherApply = Math.max(lastUpdateIDPendingPusherApply, Number(lastUpdateID));
         }
 
         const applyPush = () => applyPusherOnyxUpdates(updates, Number(lastUpdateID));
-        return advanceLastUpdateIDAfterApply(hasServerClearInPush ? applyPushWithServerClear(applyPush) : applyPush());
+        return advanceLastUpdateIDAfterApply(hasServerClearInPush ? applyServerClearOnArrival(applyPush) : applyPush());
     }
     if (type === CONST.ONYX_UPDATE_TYPES.AIRSHIP && updates) {
         const applyPush = () => applyAirshipOnyxUpdates(updates, Number(lastUpdateID));
-        return advanceLastUpdateIDAfterApply(hasServerClearInPush ? applyPushWithServerClear(applyPush) : applyPush());
+        return advanceLastUpdateIDAfterApply(hasServerClearInPush ? applyServerClearOnArrival(applyPush) : applyPush());
     }
 }
 

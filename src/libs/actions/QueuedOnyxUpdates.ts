@@ -13,8 +13,12 @@ import Onyx from 'react-native-onyx';
 let queuedOnyxUpdates: AnyOnyxUpdate[] = [];
 let currentAccountID: number | undefined;
 
-// Server data that only waits behind queued writes (see OnyxUpdates.apply). The responses of WRITE requests, and what is staged behind them, are not in here.
-const heldServerUpdates = new WeakSet<AnyOnyxUpdate>();
+// The queued updates that are server data only waiting behind queued writes (see OnyxUpdates.apply). The responses of WRITE requests, and what is
+// staged behind them, are not in here. It is emptied whenever these updates leave the queue, so an update is only ever marked while it is queued.
+let heldServerUpdates = new WeakSet<AnyOnyxUpdate>();
+
+// Flushes that carry the server's clear and have not finished writing to Onyx
+let serverClearsBeingFlushed = 0;
 
 // Queued WRITE updates only land in Onyx when flushQueue() runs, so we track a promise that settles with that
 // flush. OnyxUpdates.apply uses it to hold the lastUpdateID watermark back until the data is actually applied.
@@ -69,6 +73,7 @@ function flushQueue(): Promise<void> {
 
     // Clear queue immediately to prevent race conditions with new updates during Onyx processing
     queuedOnyxUpdates = [];
+    heldServerUpdates = new WeakSet<AnyOnyxUpdate>();
     flushPromise = null;
     resolveFlushPromise = undefined;
     rejectFlushPromise = undefined;
@@ -94,6 +99,10 @@ function flushQueue(): Promise<void> {
 
         copyUpdates = copyUpdates.filter((update) => preservedKeys.has(update.key as OnyxKey));
     }
+    const hasServerClear = copyUpdates.some((update) => update.onyxMethod === Onyx.METHOD.CLEAR);
+    if (hasServerClear) {
+        serverClearsBeingFlushed++;
+    }
     // WRITE requests gate their lastUpdateID watermark advance on this flush (see OnyxUpdates.apply), so a
     // failure here keeps the watermark back and the next reconnect can refetch and reapply the missed updates.
     return Onyx.update(copyUpdates)
@@ -104,6 +113,12 @@ function flushQueue(): Promise<void> {
             });
             rejectCurrentFlush?.(error);
             throw error;
+        })
+        .finally(() => {
+            if (!hasServerClear) {
+                return;
+            }
+            serverClearsBeingFlushed--;
         });
 }
 
@@ -116,9 +131,9 @@ function hasStagedWriteResponse(): boolean {
     return queuedOnyxUpdates.some((update) => !heldServerUpdates.has(update));
 }
 
-/** Whether the server's clear is staged for the flush */
-function hasStagedServerClear(): boolean {
-    return queuedOnyxUpdates.some((update) => update.onyxMethod === Onyx.METHOD.CLEAR);
+/** Whether the server's clear is staged for the flush, or a flush is writing it to Onyx */
+function hasPendingServerClear(): boolean {
+    return serverClearsBeingFlushed > 0 || queuedOnyxUpdates.some((update) => update.onyxMethod === Onyx.METHOD.CLEAR);
 }
 
 /**
@@ -126,7 +141,20 @@ function hasStagedServerClear(): boolean {
  * so that data must not be written after it.
  */
 function discardHeldServerUpdates() {
-    queuedOnyxUpdates = queuedOnyxUpdates.filter((update) => !heldServerUpdates.has(update));
+    const stagedUpdates = queuedOnyxUpdates.filter((update) => !heldServerUpdates.has(update));
+    if (stagedUpdates.length === queuedOnyxUpdates.length) {
+        return;
+    }
+    queuedOnyxUpdates = stagedUpdates;
+    heldServerUpdates = new WeakSet<AnyOnyxUpdate>();
+    if (stagedUpdates.length > 0) {
+        return;
+    }
+    // Nothing is left to flush. Whoever waited for the dropped data to reach Onyx is not told that it did, because it never will:
+    // its update ID is not recorded as applied, and no later flush settles this promise in its place.
+    flushPromise = null;
+    resolveFlushPromise = undefined;
+    rejectFlushPromise = undefined;
 }
 
-export {queueOnyxUpdates, flushQueue, getCurrentFlushPromise, isEmpty, hasStagedWriteResponse, hasStagedServerClear, discardHeldServerUpdates};
+export {queueOnyxUpdates, flushQueue, getCurrentFlushPromise, isEmpty, hasStagedWriteResponse, hasPendingServerClear, discardHeldServerUpdates};
