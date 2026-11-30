@@ -75,6 +75,9 @@ let airshipEventsPromise = Promise.resolve();
 // Batches with the server's clear that arrived and are being applied without waiting for the flush
 let serverClearsBeingApplied = 0;
 
+// How often held server data has been dropped for a clear. A held response uses it to notice that its data is gone (see applyHTTPSOnyxUpdates).
+let heldServerDataDrops = 0;
+
 /**
  * A clear from the server ends the session, so on HybridApp the sign-in flow restarts, the same as after a client sign-out. Onyx runs a batch's clear first and the
  * rest of the batch only once the clear succeeds, so the reset joins that batch: it lands whenever the clear does, even if a later write fails, and never when the
@@ -124,7 +127,10 @@ function applyHTTPSOnyxUpdates<TKey extends OnyxKey>(
     Log.info('[OnyxUpdateManager] Applying https update', false, {lastUpdateID});
     // For most requests we can immediately update Onyx. For write requests we queue the updates and apply them after the sequential queue has flushed to prevent a replay effect in
     // the UI. See https://github.com/Expensify/App/issues/12775 for more info.
-    const queueUpdates = <TUpdateKey extends OnyxKey>(updates: Array<OnyxUpdate<TUpdateKey>>) => queueOnyxUpdates(updates, isHeldServerData);
+    // A held response queues its pages and its success, failure and finally data in later steps. Once its data was dropped for a clear, the rest goes with it.
+    const heldServerDataDropsAtArrival = heldServerDataDrops;
+    const queueUpdates = <TUpdateKey extends OnyxKey>(updates: Array<OnyxUpdate<TUpdateKey>>) =>
+        isHeldServerData && heldServerDataDrops !== heldServerDataDropsAtArrival ? Promise.resolve() : queueOnyxUpdates(updates, isHeldServerData);
     const updateHandler: <TUpdateKey extends OnyxKey>(updates: Array<OnyxUpdate<TUpdateKey>>) => Promise<unknown> = shouldQueueUpdates ? queueUpdates : Onyx.update;
 
     // First apply any onyx data updates that are being sent back from the API. We wait for this to complete and then
@@ -204,11 +210,17 @@ function isWriteResponsePending(): boolean {
 }
 
 /**
- * Whether server data waits behind queued writes. Never around the server's clear: from the moment one arrives until it has been applied,
- * every update takes the path it takes without the hold, so nothing can end up on the wrong side of the clear.
+ * Whether server data waits behind queued writes. Never around the server's clear: from the moment one arrives until it has been applied
+ * nothing is held, so an update that arrives then takes the path it takes without the hold. What was held before is dropped (see dropHeldServerData).
  */
 function isHoldingServerData(): boolean {
     return serverClearsBeingApplied === 0 && !hasPendingServerClear() && isWriteResponsePending();
+}
+
+/** The server's clear wipes everything that came before it, so server data that was only held is dropped instead of being written after it */
+function dropHeldServerData() {
+    heldServerDataDrops++;
+    discardHeldServerUpdates();
 }
 
 /**
@@ -398,8 +410,7 @@ function apply<TKey extends OnyxKey>({lastUpdateID, previousUpdateID, type, requ
         // them in server order instead of rewinding keys the catch-up already moved forward.
         const hasServerClearInResponse = Array.isArray(response.onyxData) && response.onyxData.some((update) => update.onyxMethod === Onyx.METHOD.CLEAR);
         if (hasServerClearInResponse) {
-            // The clear wipes everything that came before it, so server data that was only held is dropped instead of being written after it
-            discardHeldServerUpdates();
+            dropHeldServerData();
         }
         // While server data is held, a catch-up also waits for writes that are still queued or unanswered. The server's clear is never held:
         // a response that carries it only joins WRITE responses that are already staged, as it does without the hold.
@@ -457,8 +468,7 @@ function apply<TKey extends OnyxKey>({lastUpdateID, previousUpdateID, type, requ
         return applyPromise;
     }
     if (hasServerClearInPush) {
-        // The clear wipes everything that came before it, so server data that was only held is dropped instead of being written after it
-        discardHeldServerUpdates();
+        dropHeldServerData();
     }
     if (type === CONST.ONYX_UPDATE_TYPES.PUSHER && updates) {
         if (shouldAdvanceLastUpdateID) {

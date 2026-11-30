@@ -484,8 +484,9 @@ describe('Server data built before a move that is still queued', () => {
             expect(await isSignedIn()).toBe(false);
         });
 
-        // The one place where the outcome differs from the behaviour without the hold, on purpose: there a push waits for the request in flight,
-        // so one that arrived before the clear can be written after it. A held push is older than the clear and is dropped.
+        // The two cases below are where the outcome differs from the behaviour without the hold, on purpose. Without the hold, data that arrived
+        // before the clear but reaches Onyx only once the clear has started is kept: a push that waits for the request in flight, or a response
+        // handled in the same tick as the clear. Held data is older than the clear and is never written after it.
         it('does not write a held push after the clear when the request in flight finishes later', async () => {
             // Given a request in flight, and a push that arrived while the move was still queued
             let finishRequest: () => void = () => undefined;
@@ -508,6 +509,32 @@ describe('Server data built before a move that is still queued', () => {
             expect(await isSignedIn()).toBe(false);
             await flushQueuedUpdates();
             expect(await getOnyxValue(OTHER_REPORT_KEY)).toBeUndefined();
+        });
+
+        it('does not write any part of a held catch-up response when the clear arrives in the same tick', async () => {
+            // When a catch-up response with finally data is held, and the clear arrives before the response has queued that finally data
+            const catchUpApplied = OnyxUpdates.apply({
+                type: CONST.ONYX_UPDATE_TYPES.HTTPS,
+                previousUpdateID: 10,
+                lastUpdateID: 12,
+                request: {
+                    command: SIDE_EFFECT_REQUEST_COMMANDS.GET_MISSING_ONYX_MESSAGES,
+                    data: {updateIDFrom: 10, updateIDTo: 12},
+                    finallyData: [{onyxMethod: Onyx.METHOD.MERGE, key: OLD_REPORT_KEY, value: {reportName: 'Loaded'}}],
+                },
+                response: {jsonCode: 200, onyxData: otherReportUpdate},
+            });
+            const clearApplied = applyCatchUp(12, 20, serverClear);
+            await catchUpApplied;
+            await clearApplied;
+            await waitForBatchedUpdates();
+
+            // Then nothing of the held response is left in the queue, and nothing of it is written after the clear
+            expect(await isSignedIn()).toBe(false);
+            expect(isQueuedOnyxUpdatesEmpty()).toBe(true);
+            await flushQueuedUpdates();
+            expect(await getOnyxValue(OTHER_REPORT_KEY)).toBeUndefined();
+            expect(await getOnyxValue(OLD_REPORT_KEY)).toBeUndefined();
         });
     });
 });
