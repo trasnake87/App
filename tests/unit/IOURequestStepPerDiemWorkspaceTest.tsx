@@ -7,7 +7,7 @@ import Navigation from '@libs/Navigation/Navigation';
 
 import BaseRequestStepWorkspace from '@pages/iou/request/step/BaseRequestStepWorkspace';
 
-import {setCustomUnitID, setMoneyRequestParticipants} from '@userActions/IOU/MoneyRequest';
+import {setCustomUnitID, setMoneyRequestCategory, setMoneyRequestParticipants} from '@userActions/IOU/MoneyRequest';
 import {setTransactionReport} from '@userActions/Transaction';
 
 import CONST from '@src/CONST';
@@ -46,12 +46,6 @@ jest.mock('@components/BlockingViews/FullPageOfflineBlockingView', () => jest.fn
 jest.mock('@hooks/useThemeStyles', () => ({
     __esModule: true,
     default: () => ({}),
-}));
-
-let mockIsOffline = false;
-jest.mock('@hooks/useNetwork', () => ({
-    __esModule: true,
-    default: () => ({isOffline: mockIsOffline}),
 }));
 
 jest.mock('@hooks/useCurrentUserPersonalDetails', () => ({
@@ -146,12 +140,16 @@ const renderPage = (isFromGlobalCreate = false) => {
             />
         </NavigationContext.Provider>
     );
-    const {rerender} = render(page());
-    const setOffline = (isOffline: boolean) => {
-        mockIsOffline = isOffline;
-        rerender(page());
-    };
-    return {...tab, setOffline};
+    render(page());
+    return tab;
+};
+
+/** Takes the app offline or back online through the same Onyx switch the "Force offline" test tool uses. */
+const setOffline = async (isOffline: boolean) => {
+    await act(async () => {
+        await Onyx.merge(ONYXKEYS.NETWORK, {shouldForceOffline: isOffline});
+    });
+    await waitForBatchedUpdatesWithAct();
 };
 
 /** Picks a workspace the list read from Onyx and lets the async selection (it reads the workspace chat first) finish. */
@@ -188,7 +186,6 @@ describe('IOURequestStepPerDiemWorkspace', () => {
 
     beforeEach(async () => {
         jest.useFakeTimers({doNotFake: ['setImmediate', 'nextTick']});
-        mockIsOffline = false;
         // The workspace chat the selection reads from Onyx, and the self DM global create falls back to
         await act(async () => {
             await Onyx.mergeCollection(ONYXKEYS.COLLECTION.REPORT, {
@@ -227,6 +224,28 @@ describe('IOURequestStepPerDiemWorkspace', () => {
         expect(Navigation.navigate).not.toHaveBeenCalled();
         expect(setMoneyRequestParticipants).not.toHaveBeenCalled();
         expect(isLoaderShown()).toBe(true);
+        // And the draft already knows the picked workspace, as it does for every pick
+        expect(setCustomUnitID).toHaveBeenCalledWith(TRANSACTION_ID, UNIT_ID, POLICY_ID);
+    });
+
+    it('waits in the tab when the picked workspace has no per diem unit yet, and opens Destination once the unit arrives with its rates', async () => {
+        // Given a workspace that arrived without its custom units, as every workspace but the default one does at sign-in
+        renderPage();
+
+        // When it is picked
+        await pickWorkspace(createPolicy(undefined, false));
+
+        // Then the tab reads the rates once and waits under the tab bar
+        expect(fetchPerDiemRates).toHaveBeenCalledTimes(1);
+        expect(Navigation.navigate).not.toHaveBeenCalled();
+        expect(isLoaderShown()).toBe(true);
+
+        // And when the unit arrives with its rates, Destination opens once, for the workspace chat
+        await receivePolicy(createPolicy(RATES));
+        expect(setCustomUnitID).toHaveBeenLastCalledWith(TRANSACTION_ID, UNIT_ID, POLICY_ID);
+        expect(fetchPerDiemRates).toHaveBeenCalledTimes(1);
+        expect(Navigation.navigate).toHaveBeenCalledTimes(1);
+        expect(jest.mocked(Navigation.navigate).mock.calls.at(0)?.[0]).toContain(WORKSPACE_CHAT_ID);
     });
 
     it('opens Destination for the workspace chat read on selection once the rates arrive, and keeps the loader while it slides in', async () => {
@@ -240,7 +259,7 @@ describe('IOURequestStepPerDiemWorkspace', () => {
 
         // Then the draft goes to the workspace chat read when the workspace was picked and Destination opens once
         expect(setMoneyRequestParticipants).toHaveBeenCalledWith(TRANSACTION_ID, [expect.objectContaining({reportID: WORKSPACE_CHAT_ID, policyID: POLICY_ID})]);
-        expect(setCustomUnitID).toHaveBeenCalledWith(TRANSACTION_ID, UNIT_ID);
+        expect(setCustomUnitID).toHaveBeenLastCalledWith(TRANSACTION_ID, UNIT_ID, POLICY_ID);
         expect(Navigation.navigate).toHaveBeenCalledTimes(1);
         expect(jest.mocked(Navigation.navigate).mock.calls.at(0)?.[0]).toContain(WORKSPACE_CHAT_ID);
         // And the list does not flash under the incoming screen
@@ -273,13 +292,17 @@ describe('IOURequestStepPerDiemWorkspace', () => {
         const {blur, emitFocus} = renderPage();
         await pickWorkspace(createPolicy(undefined));
 
+        expect(setCustomUnitID).toHaveBeenCalledTimes(1);
+
         // When the user switches to Manual and the rates arrive there
         blur();
         await receivePolicy(createPolicy(RATES));
 
-        // Then nothing is written into the draft the other tab now uses, and Destination is not pushed over it
+        // Then nothing more is written into the draft the other tab now uses, and Destination is not pushed over it
+        expect(setTransactionReport).not.toHaveBeenCalled();
         expect(setMoneyRequestParticipants).not.toHaveBeenCalled();
-        expect(setCustomUnitID).not.toHaveBeenCalled();
+        expect(setMoneyRequestCategory).not.toHaveBeenCalled();
+        expect(setCustomUnitID).toHaveBeenCalledTimes(1);
         expect(Navigation.navigate).not.toHaveBeenCalled();
 
         // And coming back to Per diem shows the list
@@ -298,11 +321,11 @@ describe('IOURequestStepPerDiemWorkspace', () => {
             jest.advanceTimersByTime(30000);
         });
 
-        // Then the loader stays under the tab bar, the draft is untouched and no screen is pushed
+        // Then the loader stays under the tab bar, the draft holds nothing but the picked workspace and no screen is pushed
         expect(isLoaderShown()).toBe(true);
         expect(setTransactionReport).not.toHaveBeenCalled();
         expect(setMoneyRequestParticipants).not.toHaveBeenCalled();
-        expect(setCustomUnitID).not.toHaveBeenCalled();
+        expect(setCustomUnitID).toHaveBeenCalledTimes(1);
         expect(Navigation.navigate).not.toHaveBeenCalled();
 
         // When the user switches to another tab and comes back
@@ -321,24 +344,46 @@ describe('IOURequestStepPerDiemWorkspace', () => {
 
     it('shows the offline view in the tab and fetches the rates again when the connection comes back mid-load', async () => {
         // Given a pick that is waiting for the rates
-        const {setOffline} = renderPage();
+        renderPage();
         await pickWorkspace(createPolicy(undefined));
         expect(fetchPerDiemRates).toHaveBeenCalledTimes(1);
 
         // When the connection drops, the tab shows its offline view
-        setOffline(true);
+        await setOffline(true);
         expect(screen.UNSAFE_queryByType(FullPageOfflineBlockingView)).not.toBeNull();
 
         // And when it comes back, the rates are read again, since a read dropped offline is not replayed
-        setOffline(false);
+        await setOffline(false);
         expect(fetchPerDiemRates).toHaveBeenCalledTimes(2);
         expect(fetchPerDiemRates).toHaveBeenLastCalledWith(POLICY_ID);
         expect(Navigation.navigate).not.toHaveBeenCalled();
     });
 
+    it('shows the list again when the user visits another tab while the tab waits offline, and a pick made offline then opens Destination', async () => {
+        // Given a pick that is waiting for the rates when the connection drops
+        const {blur, emitFocus} = renderPage();
+        await pickWorkspace(createPolicy(undefined));
+        await setOffline(true);
+        expect(screen.UNSAFE_queryByType(FullPageOfflineBlockingView)).not.toBeNull();
+
+        // When the user switches to another tab and comes back, still offline
+        blur();
+        await act(async () => {
+            emitFocus();
+        });
+
+        // Then the workspace list is back in place of the offline view
+        expect(screen.UNSAFE_queryByType(FullPageOfflineBlockingView)).toBeNull();
+        expect(screen.UNSAFE_queryByType(BaseRequestStepWorkspace)).not.toBeNull();
+
+        // And a pick made while offline opens Destination, whose offline view has its own way back
+        await pickWorkspace(createPolicy(undefined));
+        expect(Navigation.navigate).toHaveBeenCalledTimes(1);
+    });
+
     it('opens Destination at once when offline, so its offline view and reconnect fetch take over', async () => {
         // Given the user is offline
-        mockIsOffline = true;
+        await setOffline(true);
         renderPage();
 
         // When a workspace whose unit has no rates is picked
@@ -362,7 +407,7 @@ describe('IOURequestStepPerDiemWorkspace', () => {
 
     it('waits in the tab for a self-DM pick without a per diem unit and fetches again after a reconnect', async () => {
         // Given a global create draft, so the expense goes to the self DM whose policy Destination can't resolve
-        const {setOffline} = renderPage(true);
+        renderPage(true);
 
         // When a workspace without its per diem unit is picked
         await pickWorkspace(createPolicy(undefined, false));
@@ -373,13 +418,13 @@ describe('IOURequestStepPerDiemWorkspace', () => {
         expect(isLoaderShown()).toBe(true);
 
         // And when the connection drops and comes back, the rates are read again
-        setOffline(true);
-        setOffline(false);
+        await setOffline(true);
+        await setOffline(false);
         expect(fetchPerDiemRates).toHaveBeenCalledTimes(2);
 
         // And once the unit and its rates arrive, the pick finishes
         await receivePolicy(createPolicy(RATES));
-        expect(setCustomUnitID).toHaveBeenCalledWith(TRANSACTION_ID, UNIT_ID);
+        expect(setCustomUnitID).toHaveBeenLastCalledWith(TRANSACTION_ID, UNIT_ID, POLICY_ID);
         expect(Navigation.navigate).toHaveBeenCalledTimes(1);
         expect(jest.mocked(Navigation.navigate).mock.calls.at(0)?.[0]).toContain(SELF_DM_ID);
     });

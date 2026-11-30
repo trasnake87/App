@@ -47,9 +47,16 @@ function IOURequestStepPerDiemWorkspace({route, navigation, transaction}: IOUReq
     const [selfDMReport] = useOnyx(`${ONYXKEYS.COLLECTION.REPORT}${findSelfDMReportID()}`);
     const defaultExpensePolicy = useDefaultExpensePolicy();
     const personalPolicy = usePersonalPolicy();
-    const {isOffline} = useNetwork();
     const [pendingPolicyID, setPendingPolicyID] = useState<string>();
     const [pendingPolicy] = useOnyx(`${ONYXKEYS.COLLECTION.POLICY}${pendingPolicyID}`);
+    const {isOffline} = useNetwork({
+        onReconnect: () => {
+            if (!pendingPolicyID || getPerDiemCustomUnit(pendingPolicy)?.rates) {
+                return;
+            }
+            fetchPerDiemRates(pendingPolicyID);
+        },
+    });
     // Workspace chat read on selection, reused when the pending policy's per diem rates arrive
     const pendingPolicyExpenseChat = useRef<OnyxEntry<Report>>(undefined);
     const tabNavigation = useContext(NavigationContext);
@@ -69,6 +76,7 @@ function IOURequestStepPerDiemWorkspace({route, navigation, transaction}: IOUReq
         }
 
         const perDiemUnit = getPerDiemCustomUnit(policy);
+        setCustomUnitID(transactionID, perDiemUnit?.customUnitID ?? CONST.CUSTOM_UNITS.FAKE_P2P_ID, policy?.id);
         if (!perDiemUnit?.rates && policy?.id) {
             fetchPerDiemRates(policy.id);
         }
@@ -94,7 +102,6 @@ function IOURequestStepPerDiemWorkspace({route, navigation, transaction}: IOUReq
                 },
             ]);
         }
-        setCustomUnitID(transactionID, perDiemUnit?.customUnitID ?? CONST.CUSTOM_UNITS.FAKE_P2P_ID);
         setMoneyRequestCategory(transactionID, perDiemUnit?.defaultCategory ?? '', undefined);
 
         Navigation.navigate(
@@ -124,14 +131,6 @@ function IOURequestStepPerDiemWorkspace({route, navigation, transaction}: IOUReq
         return () => cancelAnimationFrame(frame);
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [pendingPolicy, pendingPolicyID]);
-
-    useEffect(() => {
-        if (isOffline || !pendingPolicyID || getPerDiemCustomUnit(pendingPolicy)?.rates) {
-            return;
-        }
-        fetchPerDiemRates(pendingPolicyID); // reads dropped offline aren't replayed
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [isOffline]);
 
     useEffect(() => {
         if (!pendingPolicyID || !tabNavigation) {
