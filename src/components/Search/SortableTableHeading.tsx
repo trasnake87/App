@@ -49,7 +49,7 @@ function SortableTableHeading({column, columnStyleOptions, shouldShowSorting, so
     const {translate} = useLocalize();
     const columnResize = useColumnResizeController();
 
-    const {columnName, translationKey, icon, isColumnSortable, sortColumnName, canEdit} = column;
+    const {columnName, translationKey, icon, isColumnSortable, sortColumnName, defaultSortOrder, canEdit} = column;
     const isSortable = shouldShowSorting && isColumnSortable;
     const sortByColumnName = sortColumnName ?? columnName;
     const isActive = sortBy === sortByColumnName;
@@ -111,7 +111,7 @@ function SortableTableHeading({column, columnStyleOptions, shouldShowSorting, so
             innerContainerStyle={innerContainerStyle}
             containerStyle={containerStyle}
             isSortable={isSortable}
-            onPress={(order: SortOrder) => onSortPress(sortByColumnName, order)}
+            onPress={(order: SortOrder) => onSortPress(sortByColumnName, isActive ? order : (defaultSortOrder ?? order))}
         >
             {resizeHandle}
         </SortableHeaderText>

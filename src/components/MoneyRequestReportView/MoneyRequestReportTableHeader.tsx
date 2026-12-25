@@ -47,6 +47,8 @@ function MoneyRequestReportTableHeader({
         ...getExpenseHeaders(icons).map((header) => ({
             ...header,
             isColumnSortable: isSortableColumnName(header.columnName),
+            // This table opens on Date/ASC, so clicking back to Date returns to it.
+            defaultSortOrder: header.columnName === CONST.SEARCH.TABLE_COLUMNS.DATE ? CONST.SEARCH.SORT_ORDER.ASC : undefined,
         })),
         {
             columnName: CONST.SEARCH.TABLE_COLUMNS.COMMENTS,

@@ -236,6 +236,9 @@ type SearchColumnConfig = {
     icon?: IconAsset;
     isColumnSortable: boolean;
     sortColumnName?: SearchSortBy;
+
+    /** The order a plain click on the heading starts with while the table is sorted by another column. Descending when not set. */
+    defaultSortOrder?: SortOrder;
     canEdit?: boolean;
 };
 type SearchDatePreset = ValueOf<typeof CONST.SEARCH.DATE_PRESETS>;
